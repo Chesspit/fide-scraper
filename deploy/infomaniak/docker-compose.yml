@@ -180,6 +180,64 @@ services:
     restart: unless-stopped
     logging: *logging
 
+  # ── Monatslauf (Review F-21): Einmal-Container, startet NIE mit "up -d" ──────
+  # scripts/monthly_update_vps.sh (cron auf ELO) ruft auf:
+  #   docker compose --profile jobs run --rm -T monthly
+  # Gleiches Image wie der Worker. Anders als dort ist data/ beschreibbar (neue
+  # FIDE-Listen, Revisionen); Berichte und Logs landen über $HOME in
+  # /home/pit/backups/fide-scraper/ (holt pull_backup_macmini.sh auf den Mac).
+  # Läuft als pit (1001), damit die Dateien auf dem Host pit gehören.
+  monthly:
+    # Kein eigener Build: nutzt das Image aus "docker compose build worker".
+    image: infomaniak-worker
+    profiles: ["jobs"]
+    command: bash scripts/monthly_update.sh
+    user: "1001:1001"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://fide:${DB_PASSWORD}@db:5432/fidedb
+      FIDE_IN_CONTAINER: "1"
+      HOME: /home/pit
+      ORCHESTRATOR_DATA_DIR: /data
+      ORCHESTRATOR_PROFILES: /app/orchestrator/profiles.yaml
+      # Steuerung von aussen durchreichen (leer = Default im Skript)
+      FIDE_FORCE_LIST_CHECK: ${FIDE_FORCE_LIST_CHECK:-0}
+      FIDE_FORCE_REVISION_APPLY: ${FIDE_FORCE_REVISION_APPLY:-0}
+      # Anreicherung NICHT im Monatslauf: braucht 1,6 GB (Spielerliste im RAM)
+      # und läuft deshalb wöchentlich nachts als eigener Dienst "enrich".
+      FIDE_RESOLVE_PENDING: "0"
+    volumes:
+      - orchestrator_data:/data
+      - ../../config.yaml:/app/config.yaml:ro
+      - ../../data:/app/data
+      - ../../frontend:/app/frontend:ro
+      - /home/pit/backups:/home/pit/backups
+    # Liste einlesen ~300 MB (gemessen 30.11.2026), Datenprüfung lief im
+    # Abnahmelauf (Paket 4) mit 1 GB.
+    mem_limit: 1g
+    logging: *logging
+
+  # ── Anreicherung neuer Partien (resolve_opponents --pending), wöchentlich ──
+  # scripts/monthly_update_vps.sh enrich (cron So 02:00 UTC, vor dem Backup).
+  # Lädt alle ~1,8 Mio Spielernamen: gemessen 1,6 GB. Das Limit begrenzt einen
+  # Ausreisser auf diesen Container; der VPS hat zusätzlich 4 GB Swap. Ohne
+  # Parquet-Cache (bräuchte nochmals 1,5 GB) — Ratings je Periode aus der DB.
+  enrich:
+    image: infomaniak-worker
+    profiles: ["jobs"]
+    command: python3 scripts/resolve_opponents.py --pending --fuzzy --pause 1
+    user: "1001:1001"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://fide:${DB_PASSWORD}@db:5432/fidedb
+      HOME: /home/pit
+    mem_limit: 2g
+    logging: *logging
+
   # ── Block 2: ELO-Einsichten in zwei Editionen aus einem Code (frontend/app.py) ──
   # intern: alle Seiten (Partien-Detail, ARPAD), BasicAuth, internelo.chesspit.net.
   # public: nur öffentliche Seiten, OHNE Passwort, mit Rate-Limit, elo.chesspit.net.

@@ -2,6 +2,12 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
+# curl + unzip für den Monatslauf (scripts/monthly_update.sh lädt und vergleicht
+# die FIDE-Listen); läuft seit Review F-21 im selben Image (Dienst "monthly").
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl unzip \
+    && rm -rf /var/lib/apt/lists/*
+
 # Install dependencies first (layer-cached)
 COPY orchestrator/requirements.txt ./orchestrator/requirements.txt
 RUN pip install --no-cache-dir -r orchestrator/requirements.txt
@@ -12,6 +18,7 @@ COPY core/        ./core/
 COPY qc/          ./qc/
 COPY orchestrator/ ./orchestrator/
 COPY scraper/     ./scraper/
+COPY scripts/     ./scripts/
 COPY config.yaml  .
 
 # Pakete (core, scraper, orchestrator …) importierbar machen, auch für

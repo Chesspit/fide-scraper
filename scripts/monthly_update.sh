@@ -12,6 +12,15 @@
 # Ist der VPS nicht erreichbar, wird der Lauf ebenfalls übersprungen (die
 # VPS-Schritte gingen ohnehin nicht) und am nächsten Tag wiederholt.
 #
+# BETRIEBSARTEN (Review F-21, seit Dezember 2026):
+#   Server (Normalfall): scripts/monthly_update_vps.sh per cron auf ELO startet
+#     dieses Skript im Einmal-Container "monthly" (Compose-Profil "jobs",
+#     FIDE_IN_CONTAINER=1). Dort direkt an der DB (db:5432), ohne Tunnel und SSH;
+#     Sperre, HOLD-Prüfung und Healthchecks macht der Wrapper.
+#   Mac (nur noch von Hand, Notfall): wie bisher über Tunnel und SSH. Liegt auf
+#     dem VPS ~/MONTHLY_RUNS_ON_VPS, verweigert der Mac-Lauf den Start, damit nie
+#     zwei Geräte gleichzeitig importieren. Erzwingen: FIDE_ALLOW_MAC_RUN=1.
+#
 # Das eigentliche Nachscrapen übernehmen die Threads auf dem VPS
 # (orchestrator/generate_list_batches.py --period, siehe Schritt 4).
 #
@@ -53,6 +62,17 @@ DATABASE_URL="${DATABASE_URL:-$(grep -m1 '^DATABASE_URL=' "$(cd "$(dirname "$0")
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DB_URL="$DATABASE_URL"
+IN_CONTAINER="${FIDE_IN_CONTAINER:-0}"
+
+# Orchestrator-Skript ausführen: im Container direkt (gleiches Image wie der
+# Worker), vom Mac aus per SSH im laufenden worker-Container.
+orch_python() {
+    if [ "$IN_CONTAINER" = "1" ]; then
+        (cd "$SCRIPT_DIR" && python3 "$@")
+    else
+        ssh "$FIDE_VPS" "cd $FIDE_VPS_COMPOSE_DIR && docker compose exec -T worker python3 $*"
+    fi
+}
 
 # launchd erbt KEIN interaktives Shell-Environment — ein blankes "python3" wäre
 # dort entweder das System-Python (ohne psycopg2) oder gar nicht auffindbar.
@@ -83,8 +103,22 @@ echo "$(date): ========================================"
 # Zentrale Sperre auf dem VPS (siehe Kopf). Liegt dort statt lokal, damit sie
 # auch den launchd-Lauf auf einem anderen Mac anhält.
 FIDE_HOLD_FILE="${FIDE_HOLD_FILE:-~/HOLD_FIDE_MONTHLY_UPDATE}"
-HOLD_REASON=$(ssh -o ConnectTimeout=15 -o BatchMode=yes "$FIDE_VPS" \
-    "if [ -e $FIDE_HOLD_FILE ]; then echo HOLD; cat $FIDE_HOLD_FILE; else echo FREE; fi" 2>/dev/null)
+if [ "$IN_CONTAINER" = "1" ]; then
+    HOLD_REASON=FREE   # HOLD prüft scripts/monthly_update_vps.sh vor dem Start
+else
+    HOLD_REASON=$(ssh -o ConnectTimeout=15 -o BatchMode=yes "$FIDE_VPS" \
+        "if [ -e $FIDE_HOLD_FILE ]; then echo HOLD; cat $FIDE_HOLD_FILE; elif [ -e ~/MONTHLY_RUNS_ON_VPS ]; then echo ONVPS; else echo FREE; fi" 2>/dev/null)
+    if [ "$HOLD_REASON" = "ONVPS" ]; then
+        if [ "${FIDE_ALLOW_MAC_RUN:-0}" = "1" ]; then
+            echo "$(date): Monatslauf läuft auf dem VPS — Mac-Lauf per FIDE_ALLOW_MAC_RUN=1 erzwungen."
+            HOLD_REASON=FREE
+        else
+            echo "$(date): Monatslauf läuft auf dem VPS (~/MONTHLY_RUNS_ON_VPS) — Mac-Lauf übersprungen."
+            echo "$(date): Erzwingen nur im Notfall: FIDE_ALLOW_MAC_RUN=1 bash scripts/monthly_update.sh"
+            exit 0
+        fi
+    fi
+fi
 case "$HOLD_REASON" in
     FREE) ;;
     HOLD*)
@@ -114,8 +148,7 @@ run_vps_resets() {
     for period in $1; do
         echo ""
         echo "$(date): === Schritt 4: VPS-Orchestrator — Listen-Gruppen für $period ==="
-        ssh "$FIDE_VPS" \
-            "cd $FIDE_VPS_COMPOSE_DIR && docker compose exec -T worker python3 orchestrator/generate_list_batches.py --period $period" \
+        orch_python orchestrator/generate_list_batches.py --period "$period" \
             || { echo "$(date): WARNUNG: generate_list_batches.py --period $period fehlgeschlagen."; ok=1; }
     done
 
@@ -128,8 +161,7 @@ run_vps_resets() {
 PENDING_REVISION_MARKER="$SCRIPT_DIR/data/.pending_revision_gap"
 run_revision_gap() {
     echo "$(date): [$1] GAP-Gruppe für die korrigierten Kombos anlegen"
-    if ssh "$FIDE_VPS" \
-        "cd $FIDE_VPS_COMPOSE_DIR && docker compose exec -T worker python3 orchestrator/generate_list_batches.py --period $1"; then
+    if orch_python orchestrator/generate_list_batches.py --period "$1"; then
         rm -f "$PENDING_REVISION_MARKER"
     else
         echo "$1" > "$PENDING_REVISION_MARKER"

@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ⚠️ STILLGELEGT seit der Umstellung auf den VPS (Review F-21, Dezember 2026):
+     Der Monatslauf läuft per cron auf ELO (scripts/monthly_update_vps.sh).
+     Diese Datei NICHT mehr installieren; monthly_update.sh verweigert auf dem
+     Mac ohnehin den Start, solange auf ELO ~/MONTHLY_RUNS_ON_VPS liegt.
+     Abmelden: launchctl unload ~/Library/LaunchAgents/net.chesspit.fide-monthly-update.plist -->
 <!-- fide-scraper: taeglicher Versuch, die neue FIDE-Rating-Liste zu holen und den
      Monatsrefresh (P1/P2/P3) + die P0-Neuzugaenge auf dem VPS anzustossen
      (siehe scripts/monthly_update.sh).

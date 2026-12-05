@@ -21,6 +21,12 @@ Zwei Modi:
                       GAP1+GAP2 auf --threads (Default dc_update_1), GAP3+GAP4
                       auf --rest-threads (Default LIST_REST_POOL).
                       --tiers GAP4 legt nur einzelne Stufen an (Nachholen).
+  --backlog 2020      Lücken-Nachlauf GAP5 (seit 05.12.2026): je Jahr ab 2020
+                      eine bzw. wenige Jahres-Gruppen über alle Föderationen
+                      für jede noch offene Soll-Kombo (z. B. Spieler, die
+                      nach einer Lücke wieder in der Liste stehen). Jahre mit
+                      einer noch offenen GAP5-Gruppe werden übersprungen.
+                      Auf --rest-threads, Priorität hinter allem anderen.
 
 Anlass (2026-10-21): Entscheidung vom 17.09., Inaktive nicht nachzuladen,
 aufgehoben — ~547k offene Kombos seit 2020, dazu ~45k für 2026-10.
@@ -28,6 +34,7 @@ aufgehoben — ~547k offene Kombos seit 2020, dazu ~45k für 2026-10.
 Usage:
     python orchestrator/generate_list_batches.py --years 2020-2026 [--dry-run]
     python orchestrator/generate_list_batches.py --period 2026-10-01 [--dry-run]
+    python orchestrator/generate_list_batches.py --backlog 2020 [--dry-run]
 """
 
 import argparse
@@ -43,7 +50,7 @@ from orchestrator.list_population import (
     UPDATE_ONLY_LIST, UPDATE_ONLY_VORLAUF, newcomer_params, newcomer_sql, population_sql,
 )
 from orchestrator.monthly_refresh_tiers import (
-    DC_UPDATE_POOL, LIST_PERIOD_TIERS, LIST_PRIORITY_TIERS, LIST_REST_POOL, TIER_CONTINENT,
+    BACKLOG_TIER, DC_UPDATE_POOL, LIST_PERIOD_TIERS, LIST_PRIORITY_TIERS, LIST_REST_POOL, TIER_CONTINENT,
     VORLAUF_TIER, list_tier_of,
 )
 from orchestrator.setup_db import connect
@@ -214,6 +221,42 @@ def build_period_groups(cur, period: date, pool: list[str], latest: date,
     return groups
 
 
+def open_backlog_years(cur) -> set[int]:
+    """Jahre mit einer noch nicht abgeschlossenen GAP5-Gruppe."""
+    cur.execute("""SELECT DISTINCT year FROM scrape_groups
+                   WHERE federation = %s AND status IN ('pending', 'running')""",
+                (BACKLOG_TIER,))
+    return {r[0] for r in cur.fetchall()}
+
+
+def build_backlog_groups(cur, since_year: int, until_year: int, pool: list[str],
+                         latest: date) -> list[dict]:
+    """GAP5: offene Soll-Kombos je Jahr, alle Föderationen in einem Topf.
+
+    Zeitraum je Jahr bis zum Vormonat (valid_periods_for_year) — die neueste
+    Periode bleibt den Perioden-Stufen GAP1–3. Jahre, für die noch eine
+    GAP5-Gruppe offen ist, überspringt er (keine doppelten Gruppen, wenn der
+    Nachlauf des Vormonats noch läuft).
+    """
+    skip = open_backlog_years(cur)
+    groups = []
+    for year in range(since_year, until_year + 1):
+        periods = valid_periods_for_year(year)
+        if not periods or year in skip:
+            continue
+        players = [(band, offen) for _f, band, offen, _fed
+                   in load_population(cur, periods[0], periods[-1], latest)]
+        if not players:
+            continue
+        year_groups = [{"federation": BACKLOG_TIER, "continent": TIER_CONTINENT,
+                        "year": year, "only_period": None, "update_only": UPDATE_ONLY_LIST,
+                        **b}
+                       for b in build_bands(players, existing_elo_mins(cur, BACKLOG_TIER, year))]
+        groups += year_groups
+    _assign_thread_affinity(groups, pool=pool)
+    return groups
+
+
 def assign_priorities(cur, groups: list[dict]) -> None:
     """Hinter alles Bestehende; neuestes Jahr, dann Stufe (stark → DACH → Rest → Vorlauf),
     dann höchstes Band zuerst."""
@@ -269,10 +312,13 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--years", help="Jahresbereich, z. B. 2020-2026")
     mode.add_argument("--period", help="Einzelne Periode YYYY-MM-01")
+    mode.add_argument("--backlog", type=int, metavar="JAHR",
+                      help="Lücken-Nachlauf GAP5: offene Soll-Kombos ab diesem Jahr")
     parser.add_argument("--threads", default=",".join(DC_UPDATE_POOL),
                         help="--period: Threads für stark + DACH (Default: %(default)s)")
     parser.add_argument("--rest-threads", default=",".join(LIST_REST_POOL),
-                        help="--period: Threads für Rest + Vorlauf (Default: %(default)s)")
+                        help="--period/--backlog: Threads für Rest, Vorlauf und Lücken "
+                             "(Default: %(default)s)")
     parser.add_argument("--tiers", default=",".join(ALL_PERIOD_TIERS),
                         help="--period: nur diese Stufen anlegen (Default: %(default)s)")
     parser.add_argument("--dry-run", action="store_true", help="Nur anzeigen, nicht schreiben")
@@ -293,6 +339,11 @@ def main() -> int:
                 parser.error(f"--tiers: unbekannt {sorted(unknown)}")
             groups = build_period_groups(cur, period, pool, latest, rest_pool, tiers)
             label = f"Liste {period:%Y-%m}"
+        elif args.backlog is not None:
+            rest_pool = [t.strip() for t in args.rest_threads.split(",") if t.strip()]
+            groups = build_backlog_groups(cur, args.backlog, date.today().year, rest_pool,
+                                          latest)
+            label = f"Lücken ab {args.backlog}"
         else:
             groups = build_year_groups(cur, parse_years(args.years), latest)
             label = f"Liste {args.years}"

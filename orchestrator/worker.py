@@ -41,7 +41,7 @@ from orchestrator.list_population import (
     UPDATE_ONLY_LIST, UPDATE_ONLY_VORLAUF, newcomer_params, newcomer_sql, population_sql,
     soll_combos, vorlauf_periods,
 )
-from orchestrator.monthly_refresh_tiers import LIST_PERIOD_TIERS, TIER_FILTERS
+from orchestrator.monthly_refresh_tiers import BACKLOG_TIER, LIST_PERIOD_TIERS, TIER_FILTERS
 from orchestrator.profile_manager import ProfileManager, PROFILES_PATH
 from orchestrator.proxy_manager import ProxyManager, is_proxy_auth_failure
 from orchestrator.queue_manager import AUTO_RETRY_MAX, Group, QueueManager, get_device_id
@@ -317,7 +317,7 @@ def get_fide_ids(pg_conn, federation: str, elo_min: int, elo_max: int,
     if list_based:
         if federation in LIST_PERIOD_TIERS:
             fed_filter, fed_params = LIST_PERIOD_TIERS[federation][1], ()
-        elif federation in TIER_FILTERS:
+        elif federation in TIER_FILTERS or federation == BACKLOG_TIER:
             fed_filter, fed_params = "TRUE", ()
         else:
             fed_filter, fed_params = "p.federation = %s", (federation,)

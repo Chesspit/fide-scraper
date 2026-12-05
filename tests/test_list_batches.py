@@ -195,3 +195,56 @@ def test_scrape_group_vorlauf_fetches_months_before_first_rating(data_db, conn, 
 def test_period_priority_vorlauf_last():
     from orchestrator.generate_list_batches import ALL_PERIOD_TIERS
     assert ALL_PERIOD_TIERS == ("GAP1", "GAP2", "GAP3", "GAP4")
+
+
+# ── GAP5: Lücken-Nachlauf (05.12.2026) ──
+
+def test_get_fide_ids_backlog_tier_pools_all_federations(data_db, conn):
+    for fid, fed in [(1, "ESP"), (2, "FRA"), (3, "IND")]:
+        data_db.insert_player(fid, federation=fed, std_rating=1600)
+        data_db.insert_rating(fid, "2022-03-01", published_rating=1600, num_games=5)
+    _listed(data_db, 1)
+    _listed(data_db, 2)                      # 3 nicht in der neuesten Liste → zurückgezogen
+    ids = worker.get_fide_ids(conn, "GAP5", 0, 9999, list_based=True,
+                              period_from="2022-01-01", period_to="2022-12-01")
+    assert ids == [1, 2]
+
+
+def test_build_backlog_groups_per_year_skips_open_and_withdrawn(data_db, conn):
+    from orchestrator.generate_list_batches import build_backlog_groups
+    # Wieder aufgetaucht: steht in der neuesten Liste, alte Perioden offen
+    data_db.insert_player(1, federation="ESP", std_rating=1600)
+    _listed(data_db, 1)
+    data_db.insert_rating(1, "2021-05-01", published_rating=1550, num_games=4)
+    data_db.insert_rating(1, "2023-02-01", published_rating=1580, num_games=6)
+    data_db.insert_rating(1, "2023-03-01", published_rating=1590, num_games=2)
+    data_db.insert_period(1, "2023-03-01")               # schon gescrapt
+    # Zurückgezogen: fehlt in der neuesten Liste
+    data_db.insert_player(2, federation="FRA", std_rating=1700)
+    data_db.insert_rating(2, "2022-04-01", published_rating=1700, num_games=3)
+    # 2021 hat noch eine offene GAP5-Gruppe → kein zweites Mal
+    data_db.insert_group(federation="GAP5", continent="GLOBAL", year=2021, elo_min=0,
+                         elo_max=9999, update_only=UPDATE_ONLY_LIST)
+
+    with conn.cursor() as cur:
+        groups = build_backlog_groups(cur, 2020, 2024, ["dc_uk", "dc_in"],
+                                      date.fromisoformat(LATEST))
+
+    assert [(g["year"], g["combos"], g["player_count"]) for g in groups] == [(2023, 1, 1)]
+    g = groups[0]
+    assert g["federation"] == "GAP5" and g["only_period"] is None
+    assert g["update_only"] == UPDATE_ONLY_LIST
+    assert (g["elo_min"], g["elo_max"]) == (0, 9999)
+    assert g["thread_affinity"] in ("dc_uk", "dc_in")
+
+
+def test_build_backlog_groups_shifts_elo_min_after_done_group(data_db, conn):
+    from orchestrator.generate_list_batches import build_backlog_groups
+    data_db.insert_player(1, federation="ESP", std_rating=1600)
+    _listed(data_db, 1)
+    data_db.insert_rating(1, "2023-02-01", published_rating=1580, num_games=6)
+    data_db.insert_group(federation="GAP5", continent="GLOBAL", year=2023, elo_min=0,
+                         elo_max=9999, status="done", update_only=UPDATE_ONLY_LIST)
+    with conn.cursor() as cur:
+        groups = build_backlog_groups(cur, 2023, 2023, ["dc_uk"], date.fromisoformat(LATEST))
+    assert [(g["elo_min"], g["elo_max"]) for g in groups] == [(-1, 9999)]

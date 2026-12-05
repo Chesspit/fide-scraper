@@ -216,6 +216,9 @@ Die **Kette** schließt fachlich nicht immer, deshalb eine Schwelle statt Einzel
 „Erklärt" heißt seit 08.11.2026: Kette schließt **ab Ro** (`ro_ok`), oder K=40/Ro ≠ Vorliste
 mit Rest ≤ `--chain-near-tolerance` (Default 10, `near`). Vorher galten K=40/Ro-Verschiebung
 ohne Betragsprüfung als erklärt (Stichprobe IND 2025-10: ab Ro schlossen davon nur ~25 %).
+Die Jahresläufe vom 08.11. liefen noch mit der alten Regel; erster Volllauf mit der neuen ist
+der vom 04.12.2026 (`qc_audit_runs.id = 17`, «unerklärt» je Jahr etwa doppelt so hoch) —
+Trendvergleiche der Kette erst ab dort.
 Die Kette ist **höchstens weich**: FIDE korrigiert Ratings nach Erscheinen der Liste rückwirkend
 (Stichprobe 08.11.2026: FIDE-Profil = Vorliste + Σ K×Δ, nur die TXT-Liste weicht ab). Sie misst
 also FIDE-Revisionen, nicht unsere Datenqualität — die prüfen Partienzahl und Formel. Die **Formel** ist
@@ -263,7 +266,13 @@ verschoben auf den nächsten Korrekturtag. Erstbefund 14.11.: Nov-Liste revidier
    jeden, der in der neuen Liste erstmals mit Rating steht, die 6 Monate davor — dort spielt er schon gewertete
    Partien, hat aber keinen Listeneintrag, die Listen-Gruppen finden sie also nie (Nov. 2026: ~3.800 Kombos mit
    ~9.200 Partien, bis dahin von P3 nebenbei geholt). Einzelne Stufen nachholen: `--tiers GAP4`.
-   Ersetzt seit 30.10.2026 P0 und seit 14.11.2026 den P1/P2/P3-Requeue (fand im Nov. nur noch 8.606 Partien in 105 h)
+   Ersetzt seit 30.10.2026 P0 und seit 14.11.2026 den P1/P2/P3-Requeue (fand im Nov. nur noch 8.606 Partien in 105 h).
+   Danach **Schritt 4b, Lücken-Nachlauf `GAP5`** (seit 05.12.2026, `generate_list_batches.py --backlog 2020`):
+   je Jahr ab `FIDE_BACKLOG_SINCE` (Default 2020, `off` schaltet ab) Jahres-Listen-Gruppen über alle
+   Föderationen für jede noch offene Soll-Kombo, auf `LIST_REST_POOL`, hinter allem anderen; Jahre mit noch
+   offener GAP5-Gruppe übersprungen. Anlass: Spieler, die in einer Liste fehlen und in der nächsten wieder
+   stehen, zählen wieder zum Soll, ihre alten Perioden holte keine Stufe (Datenprüfung 04.12.: «fehlt»
+   1.152 → 1.856, exakt so viel, wie «zurückgezogen» sank)
 5. **Nur nach Import:** Datenprüfung ab 2020 (`FIDE_AUDIT_SINCE`), Einzeiler ins Log, Bericht nach
    `~/backups/fide-scraper/audit/audit_<datum>.md`
 

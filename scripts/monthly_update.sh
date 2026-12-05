@@ -144,13 +144,23 @@ esac
 # Listen-Gruppen). Bereits gescrapte Kombos überspringt der Worker idempotent.
 # $1 = Leerzeichen-getrennte Perioden (YYYY-MM-01).
 run_vps_resets() {
-    local ok=0 period
+    local ok=0 period backlog_since="${FIDE_BACKLOG_SINCE:-2020}"
     for period in $1; do
         echo ""
         echo "$(date): === Schritt 4: VPS-Orchestrator — Listen-Gruppen für $period ==="
         orch_python orchestrator/generate_list_batches.py --period "$period" \
             || { echo "$(date): WARNUNG: generate_list_batches.py --period $period fehlgeschlagen."; ok=1; }
     done
+
+    # Lücken-Nachlauf GAP5 (seit 05.12.2026): offene Soll-Kombos älterer Perioden,
+    # vor allem von Spielern, die nach einer Lücke wieder in der Liste stehen.
+    # Die Perioden-Stufen oben sehen nur die neue Periode. Abschalten: FIDE_BACKLOG_SINCE=off.
+    if [ "$backlog_since" != "off" ]; then
+        echo ""
+        echo "$(date): === Schritt 4b: Lücken-Nachlauf (GAP5) ab $backlog_since ==="
+        orch_python orchestrator/generate_list_batches.py --backlog "$backlog_since" \
+            || { echo "$(date): WARNUNG: generate_list_batches.py --backlog fehlgeschlagen."; ok=1; }
+    fi
 
     return $ok
 }
@@ -208,7 +218,7 @@ except Exception as exc:
     print(exc, file=sys.stderr)
     sys.exit(1)
 "; then
-    echo "$(date): FEHLER: Keine DB-Verbindung über $DB_URL — Tunnel prüfen (scripts/tunnel.sh)."
+    echo "$(date): FEHLER: Keine DB-Verbindung über $(echo "$DB_URL" | sed -E 's#//([^:/@]+):[^@]*@#//\1:***@#') — Tunnel prüfen (scripts/tunnel.sh)."
     exit 1
 fi
 

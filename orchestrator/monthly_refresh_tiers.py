@@ -135,6 +135,15 @@ def list_tier_of(band: int, federation: str | None) -> str:
 # Liste kennt. Läuft auf LIST_REST_POOL.
 VORLAUF_TIER = "GAP4"
 
+# Fünfte Stufe (05.12.2026): Lücken-Nachlauf. Jahres-Listen-Gruppen über alle
+# Föderationen (update_only = 3, ohne only_period) für alle offenen Soll-Kombos
+# seit FIDE_BACKLOG_SINCE. Anlass: Spieler, die in einer Liste fehlen und in
+# der nächsten wieder stehen, zählen wieder zum Soll — ihre älteren Perioden
+# holt aber keine Perioden-Stufe (GAP1–3 nur die neue Periode, GAP4 nur echte
+# Neulinge). Datenprüfung 04.12.2026: «fehlt» 1.152 → 1.856, exakt um so viel
+# wie «zurückgezogen» sank. Läuft auf LIST_REST_POOL, hinter allem anderen.
+BACKLOG_TIER = "GAP5"
+
 # Stufen 1+2 auf den Update-Thread (klein, sofort dran), Stufe 3 verteilt auf
 # die Backfill-Threads (wie die Handverteilung vom 13.11.2026).
 LIST_PRIORITY_TIERS: tuple[str, ...] = ("GAP1", "GAP2")

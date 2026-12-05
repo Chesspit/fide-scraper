@@ -323,6 +323,11 @@ def get_fide_ids(pg_conn, federation: str, elo_min: int, elo_max: int,
             fed_filter, fed_params = "p.federation = %s", (federation,)
         with pg_conn.cursor() as cur:
             latest = latest_list_period(cur)
+            # Ohne parallele Hilfsprozesse (05.12.2026): Jahresabfragen über alle
+            # Föderationen (GAP5) brauchen parallel bis zu 32 MB shared memory je
+            # Abfrage; sechs Threads gleichzeitig sprengten /dev/shm der DB (256 MB).
+            # SET LOCAL gilt nur bis zum Ende dieser Transaktion.
+            cur.execute("SET LOCAL max_parallel_workers_per_gather = 0")
             cur.execute(population_sql(fed_filter) + " ORDER BY 1",
                         fed_params + (period_from, period_to, latest))
             return [fid for fid, band, *_ in cur.fetchall() if elo_min <= band <= elo_max]

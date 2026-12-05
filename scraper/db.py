@@ -3,7 +3,7 @@ from datetime import date
 
 import psycopg2
 import psycopg2.extras
-from psycopg2.extensions import TRANSACTION_STATUS_IDLE
+from psycopg2.extensions import TRANSACTION_STATUS_IDLE, TRANSACTION_STATUS_INERROR
 
 from core.db import connect
 from core.periods import is_valid_fide_period
@@ -75,7 +75,14 @@ def _is_connection_broken(conn) -> bool:
     if conn is None or conn.closed:
         return True
     try:
-        was_idle = conn.get_transaction_status() == TRANSACTION_STATUS_IDLE
+        status = conn.get_transaction_status()
+        if status == TRANSACTION_STATUS_INERROR:
+            # Abgebrochene Transaktion nach einem SQL-Fehler (z. B. DiskFull im
+            # shared memory, 05.12.2026): ohne rollback scheitert der Ping mit
+            # InFailedSqlTransaction, und der ganze Thread stürzt ab.
+            conn.rollback()
+            status = TRANSACTION_STATUS_IDLE
+        was_idle = status == TRANSACTION_STATUS_IDLE
         with conn.cursor() as cur:
             cur.execute("SELECT 1")
             cur.fetchone()

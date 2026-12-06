@@ -353,6 +353,102 @@ process_period() {
     return 0
 }
 
+# --- Rapid-/Blitz-Listen (seit 06.12.2026, Migration 033) -------------------
+# Gleiches Format wie die Standard-Liste, Ziel ist rapid_blitz_history. Laufen
+# unabhängig von der Standard-Liste: fehlt eine (404) oder schlägt ihr Import
+# fehl, gehen Standard-Import, Listen-Gruppen und Scraping trotzdem weiter.
+# An den Korrekturtagen wird die neueste schon importierte Rapid-/Blitz-Liste
+# erneut geladen und bei Änderung komplett neu eingespielt (kein Scraping nötig).
+fast_target_filename() {
+    K="$1" P="$2" "$PY" -c "
+import os
+y, m, _ = os.environ['P'].split('-')
+mmm = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'][int(m)-1]
+print(f\"{os.environ['K']}_{mmm}{y[2:]}frl.zip\")
+"
+}
+
+fast_is_imported() {
+    DB_URL="$DB_URL" K="$1" P="$2" SCRIPT_DIR="$SCRIPT_DIR" "$PY" -c "
+import os, sys
+sys.path.insert(0, os.environ['SCRIPT_DIR'])
+import psycopg2
+from scripts.import_rating_snapshots import fast_period_imported
+conn = psycopg2.connect(os.environ['DB_URL'], connect_timeout=10)
+sys.exit(0 if fast_period_imported(conn, os.environ['K'], os.environ['P']) else 1)
+"
+}
+
+# $1 = URL, $2 = Zieldatei. 0 = ok, 1 = 404, 2 = Fehler.
+fetch_zip() {
+    local http
+    http=$(curl -sS -L --max-time 900 --retry 3 --retry-delay 5 \
+                -o "$2.part" -w '%{http_code}' "$1" 2>/dev/null)
+    if [ "$http" = "404" ]; then rm -f "$2.part"; return 1; fi
+    if [ "$http" != "200" ] || [ ! -s "$2.part" ] || [ "$(head -c 2 "$2.part")" != "PK" ]; then
+        rm -f "$2.part"; echo "HTTP $http"; return 2
+    fi
+    mv "$2.part" "$2"
+}
+
+# $1 = rapid|blitz, $2 = Periode. Gibt 0 zurück, auch wenn nichts zu tun war;
+# setzt HAD_ERROR bei Fehlern.
+process_fast_list() {
+    local kind="$1" period="$2" name path msg
+    name=$(fast_target_filename "$kind" "$period")
+    path="$SCRIPT_DIR/data/$name"
+    if fast_is_imported "$kind" "$period"; then
+        return 0
+    fi
+    if [ ! -s "$path" ]; then
+        msg=$(fetch_zip "$FIDE_DOWNLOAD_BASE/$name" "$path")
+        case $? in
+            1) echo "$(date): [$period] $name noch nicht veröffentlicht (HTTP 404)."; return 0 ;;
+            2) echo "$(date): [$period] FEHLER: Download $name fehlgeschlagen ($msg)."; HAD_ERROR=1; return 0 ;;
+        esac
+        echo "$(date): [$period] $name heruntergeladen ($(wc -c < "$path" | tr -d ' ') Bytes)"
+    fi
+    if DATABASE_URL="$DB_URL" "$PY" "$SCRIPT_DIR/scripts/import_rating_snapshots.py" \
+        --file "$path" 2>&1 | sed "s/^/$(date): [$period]   /"; [ "${PIPESTATUS[0]}" = "0" ]; then
+        echo "$(date): [$period] $kind-Liste importiert."
+    else
+        echo "$(date): [$period] FEHLER: Import $name fehlgeschlagen."
+        HAD_ERROR=1
+    fi
+    return 0
+}
+
+# Korrekturtag: neueste importierte Rapid-/Blitz-Liste bei FIDE verändert?
+check_fast_revision() {
+    local kind="$1" period="$2" name path tmpdir msg revdir
+    name=$(fast_target_filename "$kind" "$period")
+    path="$SCRIPT_DIR/data/$name"
+    [ -s "$path" ] || return 0
+    tmpdir=$(mktemp -d)
+    msg=$(fetch_zip "$FIDE_DOWNLOAD_BASE/$name" "$tmpdir/$name")
+    if [ $? != 0 ]; then
+        echo "$(date): [$period] $kind-Änderungsprüfung: Download fehlgeschlagen ($msg) — übersprungen."
+        rm -rf "$tmpdir"; return 0
+    fi
+    if cmp -s <(unzip -p "$path") <(unzip -p "$tmpdir/$name"); then
+        echo "$(date): [$period] $kind-Liste bei FIDE unverändert."
+    else
+        revdir="$SCRIPT_DIR/data/revisions"; mkdir -p "$revdir"
+        mv "$path" "$revdir/${name%.zip}_bis_$(date +%Y-%m-%d).zip"
+        mv "$tmpdir/$name" "$path"
+        echo "$(date): [$period] $kind-Liste bei FIDE verändert — wird neu eingespielt."
+        if DATABASE_URL="$DB_URL" "$PY" "$SCRIPT_DIR/scripts/import_rating_snapshots.py" \
+            --file "$path" --force 2>&1 | sed "s/^/$(date): [$period]   /"; [ "${PIPESTATUS[0]}" = "0" ]; then
+            echo "$(date): [$period] $kind-Liste neu eingespielt."
+        else
+            echo "$(date): [$period] FEHLER: Neuimport $name fehlgeschlagen."
+            HAD_ERROR=1
+        fi
+    fi
+    rm -rf "$tmpdir"
+    return 0
+}
+
 # Prüft, ob FIDE die Liste einer schon importierten Periode verändert hat:
 # neu laden, den TXT-Inhalt mit der lokalen Datei vergleichen (ZIP-Bytes allein
 # taugen nicht, Zeitstempel im Archiv können sich ohne Inhaltsänderung ändern).
@@ -444,6 +540,22 @@ else
     # ist per Definition aktuell.
     if [ -n "$LATEST_OLD" ] && [ -z "$IMPORTED_PERIODS" ]; then
         check_list_revision "$LATEST_OLD"
+    fi
+
+    # Rapid/Blitz: fehlende Perioden nachholen; am Korrekturtag die neueste prüfen.
+    if [ "${FIDE_FAST_LISTS:-1}" = "1" ]; then
+        FAST_REV=0
+        for d in ${FIDE_REVISION_APPLY_DAYS:-14 28}; do [ "$d" = "$TODAY_DAY" ] && FAST_REV=1; done
+        for KIND in rapid blitz; do
+            LATEST_FAST=""
+            for PERIOD in $PERIODS; do
+                process_fast_list "$KIND" "$PERIOD"
+                fast_is_imported "$KIND" "$PERIOD" && LATEST_FAST="$PERIOD"
+            done
+            if [ "$FAST_REV" = "1" ] && [ -n "$LATEST_FAST" ]; then
+                check_fast_revision "$KIND" "$LATEST_FAST"
+            fi
+        done
     fi
 fi
 

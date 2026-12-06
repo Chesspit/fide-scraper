@@ -161,3 +161,27 @@ def test_single_year_and_rerun(conn):
 @requires_db
 def test_brueche_seeded(conn):
     assert q(conn, "SELECT land FROM stats_brueche WHERE art = 'register'") == [("SUI",)]
+
+
+def test_years_to_build():
+    jahre = [2006, 2007, 2008, 2025, 2026]
+    assert st.years_to_build(jahre, set(jahre), alle=False) == [2025, 2026]
+    assert st.years_to_build(jahre, {2006, 2025, 2026}, alle=False) == [2007, 2008, 2025, 2026]
+    assert st.years_to_build(jahre, set(jahre), alle=True) == jahre
+    assert st.years_to_build(jahre, set(), alle=False) == jahre
+
+
+@requires_db
+def test_default_run_keeps_old_years(conn):
+    seed(conn)
+    with conn.cursor() as cur:   # drittes, neuestes Jahr: 2012 ist dann «alt»
+        cur.execute("INSERT INTO rating_history (fide_id, period, published_rating, num_games, "
+                    "federation, inactive) VALUES (1, '2014-12-01', 2110, 1, 'SUI', false)")
+    conn.commit()
+    st.run(conn)
+    stand_2012 = q(conn, "SELECT berechnet_am FROM stats_jahr_stand WHERE jahr = 2012")
+    st.run(conn)
+    assert q(conn, "SELECT berechnet_am FROM stats_jahr_stand WHERE jahr = 2012") == stand_2012
+    assert q(conn, "SELECT sum(spieler), sum(neu) FROM stats_jahr WHERE jahr = 2014") == [(1, 0)]
+    st.run(conn, alle=True)
+    assert q(conn, "SELECT berechnet_am FROM stats_jahr_stand WHERE jahr = 2012") != stand_2012

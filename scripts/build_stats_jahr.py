@@ -2,9 +2,14 @@
 """Jahres-Übersicht für die öffentliche Seite vorberechnen (Migration 034).
 
 Füllt stats_jahr / stats_jahr_stand (Jahr × Land × Geschlecht × Altersgruppe ×
-100er-Elo-Band) und stats_datenqualitaet komplett neu, in einer Transaktion:
-die Seite sieht nie eine halbe Tabelle. Läuft im Monatslauf nach dem Import
-(Schritt 6), von Hand mit --year für einzelne Jahre.
+100er-Elo-Band) und stats_datenqualitaet neu, in einer Transaktion: die Seite
+sieht nie eine halbe Tabelle. Läuft im Monatslauf nach dem Import (Schritt 6).
+
+Normal rechnet es nur das neueste und das vorletzte Jahr (plus Jahre, die noch
+fehlen): ältere Stichtag-Listen ändern sich nicht mehr. --all rechnet alles neu,
+z. B. nachdem Land/Geschlecht/Geburtsjahr in players breit nachgeführt wurden
+(Jahre mit land_quelle 'heute' hängen am heutigen Land). Erster Volllauf
+06.12.2026: rund 1,5 h mit der alten Neu-Prüfung je Spieler.
 
 Regeln (Entscheide Pit 06.12.2026, docs/auswertungen/ENTWURF_jahresuebersicht_*.md):
 - Stichtag je Jahr = Dezember-Liste; gibt es keine (vor 2012), die letzte Liste
@@ -19,7 +24,8 @@ Regeln (Entscheide Pit 06.12.2026, docs/auswertungen/ENTWURF_jahresuebersicht_*.
 Eingebaute Summenprobe: Σ spieler je Jahr muss der Zeilenzahl der Stichtag-Liste
 entsprechen, sonst Abbruch ohne Änderung (Exit 1).
 
-    python scripts/build_stats_jahr.py              # alles neu
+    python scripts/build_stats_jahr.py              # neuestes + vorletztes Jahr, fehlende Jahre
+    python scripts/build_stats_jahr.py --all        # alles neu
     python scripts/build_stats_jahr.py --year 2026  # nur ein Jahr (+ Datenqualität)
 """
 
@@ -82,13 +88,10 @@ YEAR_INSERT_SQL = f"""
                     ELSE p.federation END AS land,
                p.sex,
                %(jahr)s - p.birth_year AS a,
-               CASE WHEN %(erstes_jahr)s THEN NULL
-                    ELSE NOT EXISTS (SELECT 1 FROM rating_history f
-                                     WHERE f.fide_id = rh.fide_id
-                                       AND f.period < %(jahr_ab)s
-                                       AND f.published_rating > 0) END AS neu
+               e.erste >= %(jahr_ab)s AS neu
         FROM rating_history rh
         JOIN players p ON p.fide_id = rh.fide_id
+        JOIN tmp_erste_liste e ON e.fide_id = rh.fide_id
         WHERE rh.period = %(stichtag)s AND rh.published_rating > 0
     ),
     partien AS (
@@ -123,6 +126,18 @@ YEAR_INSERT_SQL = f"""
     GROUP BY 1, 2, 3, 4, 5
 """
 
+# Erste Liste je Spieler, einmal je Lauf. Vorher prüfte je Jahr eine Unterabfrage
+# pro Spieler (NOT EXISTS über den Primärschlüssel) die älteren Listen: 2018 rund
+# 320.000 verstreute Heap-Zugriffe, 2016 allein 12,5 Minuten. Ein Seq Scan über
+# die ganze Tabelle kostet einmal ein paar Minuten.
+ERSTE_LISTE_SQL = """
+    CREATE TEMP TABLE tmp_erste_liste ON COMMIT DROP AS
+    SELECT fide_id, min(period) AS erste
+    FROM rating_history
+    WHERE published_rating > 0
+    GROUP BY fide_id
+"""
+
 QUALITY_SQL = f"""
     INSERT INTO stats_datenqualitaet (land, spieler, mit_elo, mit_elo_ohne_geburtsjahr,
                                       mit_elo_geburtsjahr_unplausibel, mit_elo_ohne_geschlecht)
@@ -145,6 +160,14 @@ def stichtage(periods: list[date]) -> dict[int, date]:
     for p in sorted(periods):
         result[p.year] = p          # sortiert → am Ende steht die letzte des Jahres
     return result
+
+
+def years_to_build(jahre: list[int], vorhanden: set[int], alle: bool) -> list[int]:
+    """Welche Jahre neu rechnen: alle, sonst die zwei neuesten und fehlende."""
+    if alle:
+        return list(jahre)
+    neueste = set(jahre[-2:])
+    return [j for j in jahre if j in neueste or j not in vorhanden]
 
 
 def year_facts(cur, jahr: int, stichtag: date) -> dict:
@@ -207,11 +230,13 @@ def build_quality(cur, jahr: int) -> int:
     return cur.rowcount
 
 
-def run(conn, only_year: int | None = None) -> None:
+def run(conn, only_year: int | None = None, alle: bool = False) -> None:
     with conn.cursor() as cur:
         # VPS-Container: kleines /dev/shm, parallele Hash-Joins scheitern dort (vgl. PR #34)
         cur.execute("SET LOCAL max_parallel_workers_per_gather = 0")
         cur.execute("SET LOCAL statement_timeout = 0")
+        # JIT kompiliert je Abfrage ~50 Funktionen, ohne Nutzen bei diesem Plan
+        cur.execute("SET LOCAL jit = off")
         cur.execute(PERIODS_SQL)
         periods = [r[0] for r in cur.fetchall()]
         if not periods:
@@ -224,8 +249,18 @@ def run(conn, only_year: int | None = None) -> None:
                 raise SystemExit(f"Keine Liste für {only_year} in rating_history")
             ziel = [only_year]
         else:
-            ziel = jahre
             cur.execute("DELETE FROM stats_jahr_stand WHERE jahr <> ALL(%s)", (jahre,))
+            cur.execute("SELECT jahr FROM stats_jahr_stand")
+            vorhanden = {r[0] for r in cur.fetchall()}
+            ziel = years_to_build(jahre, vorhanden, alle)
+        logger.info("Jahre: %s", ", ".join(map(str, ziel)))
+
+        t0 = time.monotonic()
+        cur.execute(ERSTE_LISTE_SQL)
+        n_erste = cur.rowcount
+        cur.execute("ALTER TABLE tmp_erste_liste ADD PRIMARY KEY (fide_id)")
+        cur.execute("ANALYZE tmp_erste_liste")
+        logger.info("  erste Liste je Spieler: %d Spieler (%.0f s)", n_erste, time.monotonic() - t0)
 
         for jahr in ziel:
             t0 = time.monotonic()
@@ -247,13 +282,15 @@ def run(conn, only_year: int | None = None) -> None:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--year", type=int, help="nur dieses Jahr neu rechnen")
+    grp = ap.add_mutually_exclusive_group()
+    grp.add_argument("--year", type=int, help="nur dieses Jahr neu rechnen")
+    grp.add_argument("--all", action="store_true", help="alle Jahre neu rechnen")
     args = ap.parse_args()
 
     conn = connect(role="ingest")
     try:
         t0 = time.monotonic()
-        run(conn, args.year)
+        run(conn, args.year, alle=args.all)
         logger.info("Jahres-Übersicht fertig (%.0f s)", time.monotonic() - t0)
     except RuntimeError as e:
         conn.rollback()

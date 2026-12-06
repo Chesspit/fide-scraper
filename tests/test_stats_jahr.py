@@ -163,25 +163,28 @@ def test_brueche_seeded(conn):
     assert q(conn, "SELECT land FROM stats_brueche WHERE art = 'register'") == [("SUI",)]
 
 
-def test_years_to_build():
-    jahre = [2006, 2007, 2008, 2025, 2026]
-    assert st.years_to_build(jahre, set(jahre), alle=False) == [2025, 2026]
-    assert st.years_to_build(jahre, {2006, 2025, 2026}, alle=False) == [2007, 2008, 2025, 2026]
-    assert st.years_to_build(jahre, set(jahre), alle=True) == jahre
-    assert st.years_to_build(jahre, set(), alle=False) == jahre
+
+def test_year_flags():
+    f = st.year_flags(n=1000, n_land=995, n_inaktiv=0, n_listen=12000, n_ng=11000)
+    assert f == {"n_liste": 1000, "land_liste": True, "mit_aktiv": False, "mit_partien": False}
+    assert st.year_flags(0, 0, 0, 0, 0)["land_liste"] is False
+    assert st.year_flags(10, 0, 10, 100, 99)["mit_partien"] is True
 
 
 @requires_db
-def test_default_run_keeps_old_years(conn):
+def test_third_year_and_neu(conn):
     seed(conn)
-    with conn.cursor() as cur:   # drittes, neuestes Jahr: 2012 ist dann «alt»
+    with conn.cursor() as cur:   # Spieler 6 erstmals in einer Nicht-Stichtag-Liste 2013
+        cur.execute("INSERT INTO players (fide_id, name, federation, sex, birth_year) "
+                    "VALUES (6, 'x', 'SUI', 'F', 2000)")
         cur.execute("INSERT INTO rating_history (fide_id, period, published_rating, num_games, "
-                    "federation, inactive) VALUES (1, '2014-12-01', 2110, 1, 'SUI', false)")
+                    "federation, inactive) VALUES "
+                    "(6, '2013-06-01', 1400, 4, 'SUI', false), "
+                    "(6, '2014-12-01', 1450, 2, 'SUI', false), "
+                    "(1, '2014-12-01', 2110, 1, 'SUI', false)")
     conn.commit()
     st.run(conn)
-    stand_2012 = q(conn, "SELECT berechnet_am FROM stats_jahr_stand WHERE jahr = 2012")
-    st.run(conn)
-    assert q(conn, "SELECT berechnet_am FROM stats_jahr_stand WHERE jahr = 2012") == stand_2012
-    assert q(conn, "SELECT sum(spieler), sum(neu) FROM stats_jahr WHERE jahr = 2014") == [(1, 0)]
-    st.run(conn, alle=True)
-    assert q(conn, "SELECT berechnet_am FROM stats_jahr_stand WHERE jahr = 2012") != stand_2012
+    # 2013: Spieler 6 nicht am Stichtag → zählt nicht; 2014: nicht neu (erste Liste 2013)
+    assert q(conn, "SELECT sum(spieler) FROM stats_jahr WHERE jahr = 2013") == [(5,)]
+    assert q(conn, "SELECT sum(spieler), sum(neu), sum(vorjahr_n), sum(vorjahr_delta) "
+                   "FROM stats_jahr WHERE jahr = 2014") == [(2, 0, 1, 5)]

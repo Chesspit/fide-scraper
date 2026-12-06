@@ -105,8 +105,8 @@ FACTS_SQL = """
            count(*)          FILTER (WHERE r IS NOT NULL) AS n,
            count(federation) FILTER (WHERE r IS NOT NULL) AS n_land,
            count(inactive)   FILTER (WHERE r IS NOT NULL) AS n_inaktiv,
-           sum(n_listen) AS n_listen,
-           sum(n_ng)     AS n_ng
+           sum(n_listen)::bigint AS n_listen,   -- sum(bigint) wäre numeric → Decimal
+           sum(n_ng)::bigint     AS n_ng
     FROM tmp_spj GROUP BY jahr
 """
 

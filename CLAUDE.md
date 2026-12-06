@@ -51,12 +51,13 @@ fide-scraper/
 │   │                             Kachelbilder per build_story_covers.py (assets/analysen/*.png, im Git)
 ├── notebooks/                 ← Block 3: marimo (NN_*.py) + noch nicht überführte .ipynb, _setup.py
 ├── deploy/infomaniak/         ← Produktions-Stack (Compose, bootstrap.sh, memory_watch.sh); Runbook docs/umzug_infomaniak.md
-├── migrations/                ← 001_initial.sql … 033_list_details_rapid_blitz.sql (022: Rollen, Frontend seit 16.11.2026 als fide_reader, s. docs/db_rollen.md); einspielen mit scripts/migrate.py
+├── migrations/                ← 001_initial.sql … 034_stats_jahresuebersicht.sql (022: Rollen, Frontend seit 16.11.2026 als fide_reader, s. docs/db_rollen.md); einspielen mit scripts/migrate.py
 ├── scripts/
 │   ├── monthly_update.sh      ← FIDE-Liste laden + importieren + Listen-Gruppen + Audit (auf ELO im Container „monthly“)
 │   ├── monthly_update_vps.sh  ← cron-Wrapper auf ELO: monthly (täglich) / enrich (wöchentlich), Sperre, HOLD, Healthchecks
 │   ├── import_rating_snapshots.py, backfill.py, resolve_opponents.py   ← Block 1
 │   ├── audit_data.py          ← CLI zu qc/audit.py: Datenprüfung ab Stichtag (--store → Dashboard)
+│   ├── build_stats_jahr.py    ← Jahres-Übersicht stats_* für die öffentliche Seite (Monatslauf Schritt 6)
 │   ├── coverage_report.py, quality_check.py, reconcile_ratings.py, verify_scrape_integrity.py ← CLIs zu qc/
 │   ├── tunnel.sh              ← SSH-Tunnel localhost:5434 → VPS:5432
 │   ├── migrate.py             ← Migrationen: --status, --baseline NNN, --only NNN (Logik core/migrations.py)
@@ -130,6 +131,7 @@ Summary-Zeile `<tr bgcolor=#e6e6e6>`: Spalte 1 = **Ro** → `rating_history.std_
 | `scrape_periods` | Scraping-Status (ok/no_data/error) + k_factor pro (fide_id, period) |
 | `rating_history` | Monatliches Rating: `std_rating` (Scraper) + `published_rating` (TXT); seit Migration 033 auch `federation`, `inactive`, `title`, `women_title` laut Liste der Periode (NULL = vor 06.12.2026 importiert, nicht nachgetragen) |
 | `rapid_blitz_history` | Rapid- und Blitz-Liste je Periode (seit Dez. 2026), bewusst getrennt von `rating_history` — dort heisst eine Zeile «steht in der Standard-Liste» |
+| `stats_jahr`, `stats_jahr_stand`, `stats_datenqualitaet`, `stats_brueche` | Vorberechnete Jahres-Übersicht für die öffentliche Seite (Migration 034, `scripts/build_stats_jahr.py`): Jahr (Stichtag Dez.-Liste, vor 2012 letzte des Jahres) × Land × Geschlecht × Altersgruppe × 100er-Band, nur summierbare Kennzahlen; `stats_brueche` von Hand gepflegt. Die Seite liest nur diese, nie `rating_history` |
 | `groups` | 175 kuratierte Scraping-Gruppen — ⚠️ eingefroren (System A, s. unten) |
 | `rating_corrections` | FIDE-Einmalkorrekturen (März 2024: +0,4×(2000−rating) für <2000er) |
 | `qc_rating_check` | QC-Fenster-Ergebnisse |
@@ -279,6 +281,9 @@ verschoben auf den nächsten Korrekturtag. Erstbefund 14.11.: Nov-Liste revidier
    erneut laden und bei Änderung komplett neu einspielen. Unabhängig von der Standard-Liste — ein Fehler hier hält nichts an.
 5. **Nur nach Import:** Datenprüfung ab 2020 (`FIDE_AUDIT_SINCE`), Einzeiler ins Log, Bericht nach
    `~/backups/fide-scraper/audit/audit_<datum>.md`
+6. **Nur nach Import:** Jahres-Übersicht `scripts/build_stats_jahr.py` (seit Dez. 2026, abschaltbar mit
+   `FIDE_STATS_JAHR=0`, Log `~/backups/fide-scraper/stats_jahr.log`): alle Jahre neu in einer Transaktion,
+   Summenprobe gegen die Stichtag-Liste — bei Abweichung bleibt der alte Stand
 
 Die **Anreicherung** (`resolve_opponents.py --pending`, Job `enrich`) ergänzt neu gescrapte Partien
 (Gegner-ID, Geschlecht, Turniertyp, Erwartungswert) — gebraucht nur für Auswertungen (Partie-/Profilseite,

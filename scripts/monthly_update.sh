@@ -622,6 +622,21 @@ else
     echo "$(date): WARNUNG: Datenprüfung abgebrochen — siehe $AUDIT_DIR/audit.log"
 fi
 
+# --- Schritt 6: Jahres-Übersicht für die öffentliche Seite (nur nach Import) --
+# Füllt stats_jahr/stats_datenqualitaet neu (Migration 034, scripts/build_stats_jahr.py),
+# in einer Transaktion; Summenprobe gegen die Liste, bei Abweichung bleibt der alte
+# Stand. Fehler halten den Monatslauf nicht an. Abschalten: FIDE_STATS_JAHR=0.
+if [ "${FIDE_STATS_JAHR:-1}" = "1" ]; then
+    STATS_LOG="$HOME/backups/fide-scraper/stats_jahr.log"
+    echo ""
+    echo "$(date): === Schritt 6: Jahres-Übersicht (stats_jahr) ==="
+    if DATABASE_URL="$DB_URL" "$PY" "$SCRIPT_DIR/scripts/build_stats_jahr.py" >>"$STATS_LOG" 2>&1; then
+        echo "$(date): $(tail -n 1 "$STATS_LOG")"
+    else
+        echo "$(date): WARNUNG: Jahres-Übersicht fehlgeschlagen — siehe $STATS_LOG"
+    fi
+fi
+
 echo ""
 echo "$(date): ========================================"
 echo "$(date): Monatliches Update abgeschlossen ✓"

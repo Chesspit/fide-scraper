@@ -5,11 +5,14 @@ Füllt stats_jahr / stats_jahr_stand (Jahr × Land × Geschlecht × Altersgruppe
 100er-Elo-Band) und stats_datenqualitaet neu, in einer Transaktion: die Seite
 sieht nie eine halbe Tabelle. Läuft im Monatslauf nach dem Import (Schritt 6).
 
-Normal rechnet es nur das neueste und das vorletzte Jahr (plus Jahre, die noch
-fehlen): ältere Stichtag-Listen ändern sich nicht mehr. --all rechnet alles neu,
-z. B. nachdem Land/Geschlecht/Geburtsjahr in players breit nachgeführt wurden
-(Jahre mit land_quelle 'heute' hängen am heutigen Land). Erster Volllauf
-06.12.2026: rund 1,5 h mit der alten Neu-Prüfung je Spieler.
+Ein einziger Seq Scan über rating_history sammelt je Spieler und Jahr alles
+Nötige (Rating/Land/inaktiv am Stichtag, Partien im Jahr, Zahl der Listen) in
+der temporären Tabelle tmp_spj; alle Jahre werden danach nur aus ihr gerechnet.
+Grund: die Zeilen einer Periode liegen über die ganze Tabelle verstreut
+(pg_stats.correlation für period ≈ 0,03). Abfragen je Jahr über den
+Perioden-Index lesen deshalb zufällig von der Platte — auf ELO rund 5 MB/s,
+15 Minuten je Jahr, Erstlauf 06.12.2026 fast 2½ Stunden. Ein Seq Scan über die
+ganze Tabelle dauerte dagegen 2½ Minuten.
 
 Regeln (Entscheide Pit 06.12.2026, docs/auswertungen/ENTWURF_jahresuebersicht_*.md):
 - Stichtag je Jahr = Dezember-Liste; gibt es keine (vor 2012), die letzte Liste
@@ -19,13 +22,13 @@ Regeln (Entscheide Pit 06.12.2026, docs/auswertungen/ENTWURF_jahresuebersicht_*.
   das heutige Land (players.federation) — stats_jahr_stand.land_quelle sagt, welches.
 - Alter = Jahr − Geburtsjahr: bis 7 zusammen, 8–19 einzeln, dann Jahrzehnte, 80+;
   unter 4 oder über 100 gilt als unbekannt.
+- Partien nur für Jahre, in denen ≥ 99 % der Listeneinträge num_games tragen.
 - Alle Kennzahlen summierbar (kein Median): die Seite fasst Zellen frei zusammen.
 
-Eingebaute Summenprobe: Σ spieler je Jahr muss der Zeilenzahl der Stichtag-Liste
-entsprechen, sonst Abbruch ohne Änderung (Exit 1).
+Eingebaute Summenprobe: Σ spieler je Jahr muss der Zahl der Spieler in der
+Stichtag-Liste entsprechen, sonst Abbruch ohne Änderung (Exit 1).
 
-    python scripts/build_stats_jahr.py              # neuestes + vorletztes Jahr, fehlende Jahre
-    python scripts/build_stats_jahr.py --all        # alles neu
+    python scripts/build_stats_jahr.py              # alle Jahre neu
     python scripts/build_stats_jahr.py --year 2026  # nur ein Jahr (+ Datenqualität)
 """
 
@@ -39,9 +42,10 @@ from core.db import connect
 
 logger = logging.getLogger(__name__)
 
-# Anteil der Stichtag-Zeilen, die Land/Inaktiv-Flag bzw. Partienzahl tragen müssen,
+# Anteil der Einträge, die Land/Inaktiv-Flag bzw. Partienzahl tragen müssen,
 # damit das Jahr als «bekannt» gilt (Nachzügler aus Revisionen lassen einzelne NULL).
 KNOWN_RATIO = 0.99
+
 
 # Python-Zwilling der SQL-Regel in AGE_GROUP_SQL (tests/test_stats_jahr.py prüft beide).
 def age_group(age: int | None) -> int | None:
@@ -77,34 +81,54 @@ PERIODS_SQL = """
     SELECT period FROM p WHERE period IS NOT NULL ORDER BY period
 """
 
+# Ein Durchgang: je (Spieler, Jahr) eine Zeile; r = Rating am Stichtag des Jahres
+# (NULL: im Jahr gelistet, aber nicht am Stichtag)
+SPJ_SQL = """
+    CREATE TEMP TABLE tmp_spj ON COMMIT DROP AS
+    SELECT rh.fide_id,
+           s.jahr,
+           count(*)                                                    AS n_listen,
+           count(rh.num_games)                                         AS n_ng,
+           sum(rh.num_games)                                           AS g,
+           max(rh.published_rating) FILTER (WHERE rh.period = s.stichtag) AS r,
+           bool_or(rh.inactive)     FILTER (WHERE rh.period = s.stichtag) AS inactive,
+           max(rh.federation)       FILTER (WHERE rh.period = s.stichtag) AS federation
+    FROM rating_history rh
+    JOIN unnest(%(jahre)s::int[], %(tage)s::date[]) AS s(jahr, stichtag)
+      ON s.jahr = extract(year FROM rh.period)::int
+    WHERE rh.published_rating > 0
+    GROUP BY rh.fide_id, s.jahr
+"""
+
+FACTS_SQL = """
+    SELECT jahr,
+           count(*)          FILTER (WHERE r IS NOT NULL) AS n,
+           count(federation) FILTER (WHERE r IS NOT NULL) AS n_land,
+           count(inactive)   FILTER (WHERE r IS NOT NULL) AS n_inaktiv,
+           sum(n_listen) AS n_listen,
+           sum(n_ng)     AS n_ng
+    FROM tmp_spj GROUP BY jahr
+"""
+
 YEAR_INSERT_SQL = f"""
     INSERT INTO stats_jahr (jahr, land, geschlecht, alter_von, elo_band, spieler, aktiv,
                             mit_partien, partien, neu, elo_summe, elo_max, vorjahr_n, vorjahr_delta)
     WITH liste AS (
-        SELECT rh.fide_id,
-               rh.published_rating AS r,
-               rh.inactive,
-               CASE WHEN %(land_liste)s THEN COALESCE(rh.federation, p.federation)
+        SELECT t.r,
+               t.inactive,
+               t.g,
+               CASE WHEN %(land_liste)s THEN COALESCE(t.federation, p.federation)
                     ELSE p.federation END AS land,
                p.sex,
                %(jahr)s - p.birth_year AS a,
-               e.erste >= %(jahr_ab)s AS neu
-        FROM rating_history rh
-        JOIN players p ON p.fide_id = rh.fide_id
-        JOIN tmp_erste_liste e ON e.fide_id = rh.fide_id
-        WHERE rh.period = %(stichtag)s AND rh.published_rating > 0
-    ),
-    partien AS (
-        SELECT fide_id, sum(num_games) AS g
-        FROM rating_history
-        WHERE %(mit_partien)s AND period >= %(jahr_ab)s AND period < %(jahr_bis)s
-          AND num_games IS NOT NULL
-        GROUP BY fide_id
-    ),
-    vor AS (
-        SELECT fide_id, published_rating AS r
-        FROM rating_history
-        WHERE period = %(vorjahr_stichtag)s AND published_rating > 0
+               e.erstes_jahr = %(jahr)s AS neu,
+               v.r AS r_vor
+        FROM tmp_spj t
+        JOIN players p ON p.fide_id = t.fide_id
+        JOIN tmp_erste e ON e.fide_id = t.fide_id
+        LEFT JOIN tmp_spj v ON v.fide_id = t.fide_id AND v.jahr = %(jahr)s - 1
+                           AND v.r IS NOT NULL
+        WHERE t.jahr = %(jahr)s AND t.r IS NOT NULL
     )
     SELECT %(jahr)s,
            COALESCE(NULLIF(TRIM(l.land), ''), '???'),
@@ -113,32 +137,18 @@ YEAR_INSERT_SQL = f"""
            l.r / 100 * 100,
            count(*),
            CASE WHEN %(mit_aktiv)s THEN count(*) FILTER (WHERE l.inactive IS FALSE) END,
-           CASE WHEN %(mit_partien)s THEN count(*) FILTER (WHERE pa.g > 0) END,
-           CASE WHEN %(mit_partien)s THEN COALESCE(sum(pa.g), 0) END,
+           CASE WHEN %(mit_partien)s THEN count(*) FILTER (WHERE l.g > 0) END,
+           CASE WHEN %(mit_partien)s THEN COALESCE(sum(l.g), 0) END,
            CASE WHEN %(erstes_jahr)s THEN NULL ELSE count(*) FILTER (WHERE l.neu) END,
            sum(l.r),
            max(l.r),
-           CASE WHEN %(mit_vorjahr)s THEN count(v.fide_id) END,
-           CASE WHEN %(mit_vorjahr)s THEN COALESCE(sum(l.r - v.r), 0) END
+           CASE WHEN %(mit_vorjahr)s THEN count(l.r_vor) END,
+           CASE WHEN %(mit_vorjahr)s THEN COALESCE(sum(l.r - l.r_vor), 0) END
     FROM liste l
-    LEFT JOIN partien pa ON pa.fide_id = l.fide_id
-    LEFT JOIN vor v ON v.fide_id = l.fide_id
     GROUP BY 1, 2, 3, 4, 5
 """
 
-# Erste Liste je Spieler, einmal je Lauf. Vorher prüfte je Jahr eine Unterabfrage
-# pro Spieler (NOT EXISTS über den Primärschlüssel) die älteren Listen: 2018 rund
-# 320.000 verstreute Heap-Zugriffe, 2016 allein 12,5 Minuten. Ein Seq Scan über
-# die ganze Tabelle kostet einmal ein paar Minuten.
-ERSTE_LISTE_SQL = """
-    CREATE TEMP TABLE tmp_erste_liste ON COMMIT DROP AS
-    SELECT fide_id, min(period) AS erste
-    FROM rating_history
-    WHERE published_rating > 0
-    GROUP BY fide_id
-"""
-
-QUALITY_SQL = f"""
+QUALITY_SQL = """
     INSERT INTO stats_datenqualitaet (land, spieler, mit_elo, mit_elo_ohne_geburtsjahr,
                                       mit_elo_geburtsjahr_unplausibel, mit_elo_ohne_geschlecht)
     SELECT COALESCE(NULLIF(TRIM(federation), ''), '???'),
@@ -162,40 +172,41 @@ def stichtage(periods: list[date]) -> dict[int, date]:
     return result
 
 
-def years_to_build(jahre: list[int], vorhanden: set[int], alle: bool) -> list[int]:
-    """Welche Jahre neu rechnen: alle, sonst die zwei neuesten und fehlende."""
-    if alle:
-        return list(jahre)
-    neueste = set(jahre[-2:])
-    return [j for j in jahre if j in neueste or j not in vorhanden]
-
-
-def year_facts(cur, jahr: int, stichtag: date) -> dict:
-    """Was ist für dieses Jahr bekannt? (Land/Inaktiv laut Liste, Partienzahl)"""
-    cur.execute(
-        """SELECT count(*), count(federation), count(inactive)
-           FROM rating_history WHERE period = %s AND published_rating > 0""",
-        (stichtag,))
-    n, n_land, n_inaktiv = cur.fetchone()
-    cur.execute(
-        """SELECT period, count(*), count(num_games)
-           FROM rating_history
-           WHERE period >= %s AND period < %s AND published_rating > 0
-           GROUP BY period""",
-        (date(jahr, 1, 1), date(jahr + 1, 1, 1)))
-    per = cur.fetchall()
-    mit_partien = bool(per) and all(ng >= KNOWN_RATIO * cnt for _, cnt, ng in per)
+def year_flags(n: int, n_land: int, n_inaktiv: int, n_listen: int, n_ng: int) -> dict:
+    """Was ist für ein Jahr bekannt? (Land/Inaktiv laut Liste, Partienzahl)"""
     return {
         "n_liste": n,
         "land_liste": n > 0 and n_land >= KNOWN_RATIO * n,
         "mit_aktiv": n > 0 and n_inaktiv >= KNOWN_RATIO * n,
-        "mit_partien": mit_partien,
+        "mit_partien": n_listen > 0 and n_ng >= KNOWN_RATIO * n_listen,
     }
 
 
-def build_year(cur, jahr: int, stichtag: date, vorjahr_stichtag: date | None,
-               erstes_jahr: bool) -> dict:
-    facts = year_facts(cur, jahr, stichtag)
+def collect(cur, tage: dict[int, date]) -> dict[int, dict]:
+    """Der eine Durchgang durch rating_history; liefert die Kennzeichen je Jahr."""
+    jahre = sorted(tage)
+    # Seq Scan erzwingen: über den Perioden-Index würde Postgres verstreut lesen
+    cur.execute("SET LOCAL enable_indexscan = off")
+    cur.execute("SET LOCAL enable_bitmapscan = off")
+    cur.execute("SET LOCAL work_mem = '128MB'")
+    cur.execute(SPJ_SQL, {"jahre": jahre, "tage": [tage[j] for j in jahre]})
+    n_zeilen = cur.rowcount
+    cur.execute("SET LOCAL enable_indexscan = on")
+    cur.execute("SET LOCAL enable_bitmapscan = on")
+    cur.execute("CREATE INDEX ON tmp_spj (jahr, fide_id)")
+    cur.execute("""CREATE TEMP TABLE tmp_erste ON COMMIT DROP AS
+                   SELECT fide_id, min(jahr) AS erstes_jahr FROM tmp_spj GROUP BY fide_id""")
+    cur.execute("ALTER TABLE tmp_erste ADD PRIMARY KEY (fide_id)")
+    cur.execute("ANALYZE tmp_spj")
+    cur.execute("ANALYZE tmp_erste")
+    cur.execute(FACTS_SQL)
+    flags = {row[0]: year_flags(*row[1:]) for row in cur.fetchall()}
+    logger.info("  Durchgang: %d Zeilen Spieler × Jahr", n_zeilen)
+    return flags
+
+
+def build_year(cur, jahr: int, stichtag: date, facts: dict, mit_vorjahr: bool,
+               erstes_jahr: bool) -> int:
     cur.execute("DELETE FROM stats_jahr_stand WHERE jahr = %s", (jahr,))   # CASCADE → stats_jahr
     cur.execute(
         """INSERT INTO stats_jahr_stand (jahr, stichtag, land_quelle, mit_aktiv, mit_partien)
@@ -204,12 +215,8 @@ def build_year(cur, jahr: int, stichtag: date, vorjahr_stichtag: date | None,
          facts["mit_aktiv"], facts["mit_partien"]))
     cur.execute(YEAR_INSERT_SQL, {
         "jahr": jahr,
-        "jahr_ab": date(jahr, 1, 1),
-        "jahr_bis": date(jahr + 1, 1, 1),
-        "stichtag": stichtag,
-        "vorjahr_stichtag": vorjahr_stichtag,
         "erstes_jahr": erstes_jahr,
-        "mit_vorjahr": vorjahr_stichtag is not None,
+        "mit_vorjahr": mit_vorjahr,
         "land_liste": facts["land_liste"],
         "mit_aktiv": facts["mit_aktiv"],
         "mit_partien": facts["mit_partien"],
@@ -221,7 +228,7 @@ def build_year(cur, jahr: int, stichtag: date, vorjahr_stichtag: date | None,
         raise RuntimeError(
             f"Summenprobe {jahr}: Σ spieler {summe} ≠ Stichtag-Liste {facts['n_liste']} "
             f"({stichtag}) — Abbruch, nichts geändert")
-    return {**facts, "zellen": zellen}
+    return zellen
 
 
 def build_quality(cur, jahr: int) -> int:
@@ -230,7 +237,7 @@ def build_quality(cur, jahr: int) -> int:
     return cur.rowcount
 
 
-def run(conn, only_year: int | None = None, alle: bool = False) -> None:
+def run(conn, only_year: int | None = None) -> None:
     with conn.cursor() as cur:
         # VPS-Container: kleines /dev/shm, parallele Hash-Joins scheitern dort (vgl. PR #34)
         cur.execute("SET LOCAL max_parallel_workers_per_gather = 0")
@@ -250,28 +257,23 @@ def run(conn, only_year: int | None = None, alle: bool = False) -> None:
             ziel = [only_year]
         else:
             cur.execute("DELETE FROM stats_jahr_stand WHERE jahr <> ALL(%s)", (jahre,))
-            cur.execute("SELECT jahr FROM stats_jahr_stand")
-            vorhanden = {r[0] for r in cur.fetchall()}
-            ziel = years_to_build(jahre, vorhanden, alle)
-        logger.info("Jahre: %s", ", ".join(map(str, ziel)))
+            ziel = jahre
 
         t0 = time.monotonic()
-        cur.execute(ERSTE_LISTE_SQL)
-        n_erste = cur.rowcount
-        cur.execute("ALTER TABLE tmp_erste_liste ADD PRIMARY KEY (fide_id)")
-        cur.execute("ANALYZE tmp_erste_liste")
-        logger.info("  erste Liste je Spieler: %d Spieler (%.0f s)", n_erste, time.monotonic() - t0)
+        flags = collect(cur, tage)     # immer alle Jahre: «neu» braucht die ganze Geschichte
+        logger.info("  (%.0f s)", time.monotonic() - t0)
 
         for jahr in ziel:
             t0 = time.monotonic()
-            vor = tage.get(jahr - 1)
-            info = build_year(cur, jahr, tage[jahr], vor, erstes_jahr=(jahr == jahre[0]))
+            f = flags[jahr]
+            zellen = build_year(cur, jahr, tage[jahr], f, mit_vorjahr=(jahr - 1) in tage,
+                                erstes_jahr=(jahr == jahre[0]))
             logger.info(
                 "  %d: Stichtag %s, %d Spieler, %d Zellen, Land %s, aktiv %s, Partien %s (%.0f s)",
-                jahr, tage[jahr], info["n_liste"], info["zellen"],
-                "laut Liste" if info["land_liste"] else "heutiges",
-                "ja" if info["mit_aktiv"] else "nein",
-                "ja" if info["mit_partien"] else "nein",
+                jahr, tage[jahr], f["n_liste"], zellen,
+                "laut Liste" if f["land_liste"] else "heutiges",
+                "ja" if f["mit_aktiv"] else "nein",
+                "ja" if f["mit_partien"] else "nein",
                 time.monotonic() - t0)
 
         n = build_quality(cur, date.today().year)
@@ -282,15 +284,13 @@ def run(conn, only_year: int | None = None, alle: bool = False) -> None:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    grp = ap.add_mutually_exclusive_group()
-    grp.add_argument("--year", type=int, help="nur dieses Jahr neu rechnen")
-    grp.add_argument("--all", action="store_true", help="alle Jahre neu rechnen")
+    ap.add_argument("--year", type=int, help="nur dieses Jahr neu rechnen")
     args = ap.parse_args()
 
     conn = connect(role="ingest")
     try:
         t0 = time.monotonic()
-        run(conn, args.year, alle=args.all)
+        run(conn, args.year)
         logger.info("Jahres-Übersicht fertig (%.0f s)", time.monotonic() - t0)
     except RuntimeError as e:
         conn.rollback()

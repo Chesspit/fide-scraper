@@ -282,9 +282,9 @@ verschoben auf den nächsten Korrekturtag. Erstbefund 14.11.: Nov-Liste revidier
 5. **Nur nach Import:** Datenprüfung ab 2020 (`FIDE_AUDIT_SINCE`), Einzeiler ins Log, Bericht nach
    `~/backups/fide-scraper/audit/audit_<datum>.md`
 6. **Nur nach Import:** Jahres-Übersicht `scripts/build_stats_jahr.py` (seit Dez. 2026, abschaltbar mit
-   `FIDE_STATS_JAHR=0`, Log `~/backups/fide-scraper/stats_jahr.log`): neuestes und vorletztes Jahr (plus fehlende)
-   neu in einer Transaktion, Summenprobe gegen die Stichtag-Liste — bei Abweichung bleibt der alte Stand.
-   Alles neu: `--all` von Hand (nötig, wenn Land/Geschlecht/Geburtsjahr in `players` breit nachgeführt wurden)
+   `FIDE_STATS_JAHR=0`, Log `~/backups/fide-scraper/stats_jahr.log`): alle Jahre neu in einer Transaktion aus
+   **einem** Seq Scan über `rating_history` (Abfragen je Periode lesen verstreut, ~15 Min je Jahr),
+   Summenprobe gegen die Stichtag-Liste — bei Abweichung bleibt der alte Stand
 
 Die **Anreicherung** (`resolve_opponents.py --pending`, Job `enrich`) ergänzt neu gescrapte Partien
 (Gegner-ID, Geschlecht, Turniertyp, Erwartungswert) — gebraucht nur für Auswertungen (Partie-/Profilseite,

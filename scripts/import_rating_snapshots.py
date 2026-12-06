@@ -478,6 +478,44 @@ def import_fast_snapshot(conn, filepath: Path, kind: str, period: str,
                 kind, r["updated"], r["reset"])
 
 
+def backfill_details(conn, filepath: Path, period: str) -> int:
+    """Nur Land/inaktiv/Titel einer schon importierten Periode nachtragen.
+
+    Für Perioden, die vor Migration 033 importiert wurden. Ändert weder
+    published_rating noch num_games noch players und legt keine Zeilen an —
+    sicher auch dann, wenn die DB eine spätere FIDE-Revision der Liste enthält
+    als die Datei (Nov. 2026: data/ hält die Originalfassung, die DB die
+    Korrektur). Spieler, die in der Datei fehlen, bleiben NULL.
+    """
+    players = parse_snapshot(filepath)
+    rows = [(p["fide_id"], p.get("federation") or None, not p["active"],
+             p.get("title"), p.get("women_title"))
+            for p in players if p["std_rating"]]
+    updated = 0
+    with conn:
+        with conn.cursor() as cur:
+            period_sql = cur.mogrify("%s::date", (period,)).decode()
+            sql = f"""
+                UPDATE rating_history rh
+                SET federation = v.federation, inactive = v.inactive,
+                    title = v.title, women_title = v.women_title
+                FROM (VALUES %s) AS v(fide_id, federation, inactive, title, women_title)
+                WHERE rh.fide_id = v.fide_id AND rh.period = {period_sql}
+                  AND (rh.federation, rh.inactive, rh.title, rh.women_title)
+                      IS DISTINCT FROM (v.federation, v.inactive, v.title, v.women_title)
+            """
+            for i in range(0, len(rows), 5000):
+                chunk = rows[i:i + 5000]
+                psycopg2.extras.execute_values(
+                    cur, sql, chunk,
+                    template="(%s::integer, %s::char(3), %s::boolean, %s::text, %s::text)",
+                    page_size=len(chunk))
+                updated += cur.rowcount
+    logger.info("  %s: Details für %d Zeilen nachgetragen (period=%s)",
+                filepath.name, updated, period)
+    return updated
+
+
 def import_snapshot(conn, filepath: Path, period: str, force: bool = False):
     if not force and period_already_imported(conn, period):
         logger.info("Skipping %s (period=%s already imported — use --force to re-import)",
@@ -539,6 +577,9 @@ def main():
                         help="Show scraped-vs-published mismatches")
     parser.add_argument("--force", action="store_true",
                         help="Re-import already-imported periods (default: skip)")
+    parser.add_argument("--details-only", action="store_true",
+                        help="Nur Land/inaktiv/Titel schon importierter Standard-Perioden "
+                             "nachtragen (Migration 033); Ratings/Partien/players bleiben")
     parser.add_argument("--from-period", type=str, default=None,
                         help="Only import snapshots from this period onwards (YYYY-MM-01)")
     args = parser.parse_args()
@@ -548,7 +589,14 @@ def main():
         options="-c statement_timeout=900000",
     )
     try:
-        if args.file and fast_list_from_filename(Path(args.file)):
+        if args.file and args.details_only:
+            period = period_from_filename(Path(args.file))
+            if not period:
+                logger.error("--details-only braucht eine Standard-Liste: %s", args.file)
+                sys.exit(1)
+            backfill_details(conn, Path(args.file), period)
+            sync_players_from_latest(conn, period)
+        elif args.file and fast_list_from_filename(Path(args.file)):
             kind, period = fast_list_from_filename(Path(args.file))
             import_fast_snapshot(conn, Path(args.file), kind, period, force=args.force)
         elif args.file:
@@ -573,6 +621,25 @@ def main():
                 logger.info("Filtered to %d snapshot files (from %s)", len(snapshots), args.from_period)
             else:
                 logger.info("Found %d snapshot files", len(snapshots))
+
+            if args.details_only:
+                # Nur echte Standard-Monatslisten: die FOA-Gesamtliste würde für
+                # April 2026 sonst die standard_apr26frl verdrängen (gleiche Periode)
+                done = set()
+                for f in sorted(DATA_DIR.glob("*.zip")) + sorted(DATA_DIR.glob("*.txt")):
+                    period = period_from_filename(f)
+                    if (not period or period in done or CURRENT_PATTERN.search(f.name)
+                            or (args.from_period and period < args.from_period)):
+                        continue
+                    done.add(period)
+                    backfill_details(conn, f, period)
+                # players erst jetzt nachführen, wenn die neueste Periode dabei war
+                # (sync prüft selbst, ob es die global neueste ist)
+                if done:
+                    r = sync_players_from_latest(conn, max(done))
+                    logger.info("  players: %d nachgeführt, %d auf std_rating=0",
+                                r["updated"], r["reset"])
+                return
 
             for filepath, period in snapshots:
                 import_snapshot(conn, filepath, period, force=args.force)

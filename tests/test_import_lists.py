@@ -217,3 +217,19 @@ def test_rapid_reimport_is_idempotent_and_drops_unlisted(conn, tmp_path):
     assert q(conn, "SELECT count(*) FROM rapid_blitz_history") == [(41,)]
     assert q(conn, "SELECT rapid_rating FROM players WHERE fide_id=101") == [(None,)]
     assert q(conn, "SELECT count(*) FROM players WHERE rapid_rating = 1400") == [(20,)]
+
+
+@requires_db
+def test_details_only_keeps_revised_ratings(conn, tmp_path):
+    f = write_list(tmp_path / "standard_nov26frl.txt", "NOV26", [A, C])
+    imp.import_snapshot(conn, f, "2026-11-01")
+    # Stand wie vor Migration 033 + spätere FIDE-Revision in der DB
+    q(conn, "UPDATE rating_history SET federation=NULL, inactive=NULL, title=NULL, "
+            "women_title=NULL, published_rating=published_rating+5, num_games=9 RETURNING 1")
+    q(conn, "UPDATE players SET federation='XXX' RETURNING 1")
+    assert imp.backfill_details(conn, f, "2026-11-01") == 2
+    assert q(conn, "SELECT fide_id, published_rating, num_games, federation, inactive, title, "
+                   "women_title FROM rating_history ORDER BY 1") \
+        == [(101, 2005, 9, "SUI", False, None, "WFM"), (103, 1605, 9, "AUT", False, "FM", None)]
+    assert q(conn, "SELECT DISTINCT federation FROM players") == [("XXX",)]   # players unberührt
+    assert imp.backfill_details(conn, f, "2026-11-01") == 0                   # nichts mehr zu tun

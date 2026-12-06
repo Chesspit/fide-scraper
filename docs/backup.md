@@ -7,7 +7,7 @@ Stand 17.11.2026. Vorlage für die Cloud-Stufe: tunnelbliq `ops/backup_db_vps.sh
 | Stufe | Wo | Was | Aufbewahrung |
 |---|---|---|---|
 | 1 lokal | ELO `~/backups/fide-scraper/` | `pg_dump -Fc` von `fidedb` (~1,7 GB) + `config/` (`.env`, `runtime_settings.json`, Proxy-Marker; Rechte 600) | die 3 neuesten Dumps |
-| 2 Mac | `~/backups/fide-scraper/vps/` | `pull_backup_macmini.sh` (launchd, Boot + 09:30): Dumps, `config/`, Parquet-Caches | 5 Tage, mind. 2 |
+| 2 Mac | `~/backups/fide-scraper/vps/` | `pull_backup_macmini.sh` (launchd, Boot + 09:30): Dumps, `config/`, Parquet-Caches | 2 Tage (= 3 Dumps), mind. 2; seit 06.12.2026, vorher 5 Tage |
 | 3 Cloud | Infomaniak Object Storage, Bucket `elo-backup` | `daily/` jeder Dump · `monthly/` ein Dump je Monat · `config-crypt/` verschlüsselt | `daily/` 14 Tage, `monthly/` **nie gelöscht** |
 
 Cron auf ELO (unverändert): `45 3 * * * FIDE_DB_CONTAINER=fide-db /opt/fide-scraper/scripts/backup_fide_vps.sh`.

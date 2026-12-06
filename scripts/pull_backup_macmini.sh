@@ -19,7 +19,7 @@ set -euo pipefail
 VPS="$FIDE_VPS"
 DEST="$HOME/backups/fide-scraper/vps"
 LOG="$HOME/backups/fide-scraper/pull.log"
-RETENTION_DAYS_PG=5        # ~9 GB bei 1,7-GB-Dumps (Nov. 2026)
+RETENTION_DAYS_PG=2        # = 3 Dumps wie auf dem VPS, ~5,4 GB (Entscheid Pit 2026-12-06, vorher 5 Tage = 6 Dumps, 11 GB)
 # Checkout auf dem VPS: FIDE_VPS_COMPOSE_DIR ist <repo>/deploy/infomaniak
 VPS_REPO="${FIDE_VPS_COMPOSE_DIR%/deploy/*}"
 PARQUET_DEST="$DEST/parquet"

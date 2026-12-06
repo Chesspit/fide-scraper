@@ -51,7 +51,7 @@ fide-scraper/
 │   │                             Kachelbilder per build_story_covers.py (assets/analysen/*.png, im Git)
 ├── notebooks/                 ← Block 3: marimo (NN_*.py) + noch nicht überführte .ipynb, _setup.py
 ├── deploy/infomaniak/         ← Produktions-Stack (Compose, bootstrap.sh, memory_watch.sh); Runbook docs/umzug_infomaniak.md
-├── migrations/                ← 001_initial.sql … 032_autovacuum_large_tables.sql (022: Rollen, Frontend seit 16.11.2026 als fide_reader, s. docs/db_rollen.md); einspielen mit scripts/migrate.py
+├── migrations/                ← 001_initial.sql … 033_list_details_rapid_blitz.sql (022: Rollen, Frontend seit 16.11.2026 als fide_reader, s. docs/db_rollen.md); einspielen mit scripts/migrate.py
 ├── scripts/
 │   ├── monthly_update.sh      ← FIDE-Liste laden + importieren + Listen-Gruppen + Audit (auf ELO im Container „monthly“)
 │   ├── monthly_update_vps.sh  ← cron-Wrapper auf ELO: monthly (täglich) / enrich (wöchentlich), Sperre, HOLD, Healthchecks
@@ -125,10 +125,11 @@ Summary-Zeile `<tr bgcolor=#e6e6e6>`: Spalte 1 = **Ro** → `rating_history.std_
 
 | Tabelle | Inhalt |
 |---------|--------|
-| `players` | ~1,8 Mio FIDE-Spieler; `active` = FIDE-Status; `sex`; `analysis_group` = ⚠️ eingefroren, s. unten |
+| `players` | ~1,8 Mio FIDE-Spieler, Stand der **neuesten** Liste: der Import führt `std_rating`, `federation`, Titel, `active` nach, Nicht-mehr-Gelistete bekommen `std_rating = 0`; `rapid_rating`/`blitz_rating` (NULL = nicht in der neuesten Liste); `analysis_group` = ⚠️ eingefroren, s. unten |
 | `game_results` | Einzelpartien; UNIQUE `(fide_id, period, game_index)` |
 | `scrape_periods` | Scraping-Status (ok/no_data/error) + k_factor pro (fide_id, period) |
-| `rating_history` | Monatliches Rating: `std_rating` (Scraper) + `published_rating` (TXT) |
+| `rating_history` | Monatliches Rating: `std_rating` (Scraper) + `published_rating` (TXT); seit Migration 033 auch `federation`, `inactive`, `title`, `women_title` laut Liste der Periode (NULL = vor 06.12.2026 importiert, nicht nachgetragen) |
+| `rapid_blitz_history` | Rapid- und Blitz-Liste je Periode (seit Dez. 2026), bewusst getrennt von `rating_history` — dort heisst eine Zeile «steht in der Standard-Liste» |
 | `groups` | 175 kuratierte Scraping-Gruppen — ⚠️ eingefroren (System A, s. unten) |
 | `rating_corrections` | FIDE-Einmalkorrekturen (März 2024: +0,4×(2000−rating) für <2000er) |
 | `qc_rating_check` | QC-Fenster-Ergebnisse |
@@ -273,6 +274,9 @@ verschoben auf den nächsten Korrekturtag. Erstbefund 14.11.: Nov-Liste revidier
    offener GAP5-Gruppe übersprungen. Anlass: Spieler, die in einer Liste fehlen und in der nächsten wieder
    stehen, zählen wieder zum Soll, ihre alten Perioden holte keine Stufe (Datenprüfung 04.12.: «fehlt»
    1.152 → 1.856, exakt so viel, wie «zurückgezogen» sank)
+4c. **Rapid/Blitz** (seit 06.12.2026, an jedem Prüftag, abschaltbar mit `FIDE_FAST_LISTS=0`): `rapid_`/`blitz_<mmm><yy>frl.zip`
+   für jede noch fehlende Periode der letzten 3 Monate laden und nach `rapid_blitz_history` importieren; am 14./28. die neueste
+   erneut laden und bei Änderung komplett neu einspielen. Unabhängig von der Standard-Liste — ein Fehler hier hält nichts an.
 5. **Nur nach Import:** Datenprüfung ab 2020 (`FIDE_AUDIT_SINCE`), Einzeiler ins Log, Bericht nach
    `~/backups/fide-scraper/audit/audit_<datum>.md`
 

@@ -113,6 +113,11 @@ def detect_columns_from_header(header_line: str) -> dict:
         gpos = header_line.find(games_label)
         if gpos >= 0:
             cols["std_games"] = (gpos, gpos + width)
+            # K-Faktor direkt dahinter ("Gms K  B-day", seit 2013; auch in den
+            # Rapid-/Blitz-Listen). Pre-2013 und die FOA-Gesamtliste ("SK") nicht.
+            kpos = header_line.find(" K ", gpos)
+            if kpos >= 0:
+                cols["k_factor"] = (kpos + 1, kpos + 3)
             break
 
     if len(cols) >= 6:
@@ -189,6 +194,9 @@ def parse_player_line(line: str, columns: dict) -> dict | None:
     except ValueError:
         std_games = None
 
+    k_str = extract("k_factor") if "k_factor" in columns else ""
+    k_factor = int(k_str) if k_str.isdigit() else None
+
     return {
         "fide_id": int(fide_id_str),
         "name": name,
@@ -200,6 +208,7 @@ def parse_player_line(line: str, columns: dict) -> dict | None:
         "birth_year": birth_year,
         "active": active,
         "std_games": std_games,
+        "k_factor": k_factor,
     }
 
 
